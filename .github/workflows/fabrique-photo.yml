@@ -1,0 +1,79 @@
+# Fabrication EN LIGNE (ordinateurs GitHub, gratuit et illimité : dépôt public) : photo -> cheval animé et contrôlé.
+# Lancer : déposer commandes/<nom>.json = {"photo": "<chemin dans le dépôt ou URL>", "nom": "<Nom>"} , ou « Run workflow » (appli GitHub).
+# Résultat : onglet Actions -> la fabrication -> « Artifacts » : cheval.glb, rapport LiDAR (rapport.html), vidéos 5 angles, journal.
+name: Fabrique photo -> cheval
+on:
+  workflow_dispatch:
+    inputs:
+      photo: { description: "Photo (chemin dans le dépôt ou URL)", required: true }
+      nom: { description: "Nom du cheval", required: true, default: "Cheval" }
+  push:
+    paths: ['commandes/*.json']
+permissions:
+  contents: write
+jobs:
+  fabrique:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 2 }
+      - name: Lire la commande
+        id: cmd
+        run: |
+          if [ -n "${{ github.event.inputs.photo }}" ]; then
+            echo "photo=${{ github.event.inputs.photo }}" >> $GITHUB_OUTPUT; echo "nom=${{ github.event.inputs.nom }}" >> $GITHUB_OUTPUT; echo "id=manuel-${{ github.run_id }}" >> $GITHUB_OUTPUT
+          else
+            f=$(git diff --name-only HEAD~1 HEAD -- commandes/ | grep '\.json$' | tail -1)
+            echo "photo=$(python3 -c "import json;print(json.load(open('$f'))['photo'])")" >> $GITHUB_OUTPUT
+            echo "nom=$(python3 -c "import json;print(json.load(open('$f')).get('nom','Cheval'))")" >> $GITHUB_OUTPUT
+            echo "id=$(basename $f .json)" >> $GITHUB_OUTPUT
+          fi
+      - name: Blender 4.2 (cache)
+        uses: actions/cache@v4
+        with: { path: ~/blender, key: blender-4.2.3-linux }
+      - name: Installer Blender, ffmpeg, affichage virtuel
+        run: |
+          if [ ! -x ~/blender/blender ]; then
+            mkdir -p ~/blender && curl -sL https://download.blender.org/release/Blender4.2/blender-4.2.3-linux-x64.tar.xz | tar -xJ -C ~/blender --strip-components=1
+          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg xvfb libgl1-mesa-dri libegl1 libxkbcommon0 libsm6 libxi6 libxrender1 libxxf86vm1 libxfixes3 > /dev/null
+          ~/blender/blender --version | head -1
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - name: IA de profondeur (CPU)
+        run: pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch transformers pillow scipy numpy
+      - name: Cheval modèle (release publique)
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release download modele-perle -p perle-b24.blend -D unreal-chevaux/rig --clobber
+      - name: Fabriquer
+        env:
+          BLENDER: /home/runner/blender/blender
+          PYTHON_IA: python
+          MAX: '14'
+          BANC_JEU: '0'
+        run: xvfb-run -a python fabrique/depuis_photo.py --photo "${{ steps.cmd.outputs.photo }}" --nom "${{ steps.cmd.outputs.nom }}" --sortie sortie
+      - name: Résultat
+        if: always()
+        run: cat sortie/resultat.json 2>/dev/null || tail -40 sortie/journal.txt
+      - name: Publier le résultat (pour le site)
+        if: always()
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          t="fabrication-${{ steps.cmd.outputs.id }}"; f=""
+          for x in sortie/cheval.glb sortie/resultat.json sortie/journal.txt sortie/lidar/rapport.html sortie/lidar/planche_Gallop.jpg sortie/lidar/planche_Trot.jpg; do [ -f "$x" ] && f="$f $x"; done
+          gh release create "$t" $f --title "Fabrication ${{ steps.cmd.outputs.nom }}" --notes "Fabrication en ligne (essai ${{ github.run_id }})." --prerelease --target ${{ github.sha }} || gh release upload "$t" $f --clobber
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cheval-${{ steps.cmd.outputs.nom }}
+          path: |
+            sortie/cheval.glb
+            sortie/resultat.json
+            sortie/journal.txt
+            sortie/recalage/
+            sortie/lidar/rapport.html
+            sortie/lidar/rapport.json
+            sortie/lidar/*.jpg
+            sortie/lidar/videos/
+          retention-days: 30
