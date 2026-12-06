@@ -8,6 +8,7 @@ on:
       photo: { description: "Photo (chemin dans le dépôt ou URL)", required: true }
       nom: { description: "Nom du cheval", required: true, default: "Cheval" }
   push:
+    branches: [main]
     paths: ['commandes/*.json']
 permissions:
   contents: write
