@@ -12,10 +12,37 @@ on:
   push:
     branches: [main]
     paths: ['commandes/*.json']
+  schedule:
+    - cron: '*/5 * * * *'   # relève la file du site toutes les 5 min (GitHub peut retarder de quelques minutes)
 permissions:
   contents: write
+  id-token: write   # jeton OIDC : prouve au site que c'est bien ce dépôt (aucun secret)
+env:
+  SITE: https://criniere-fabrique.hugosulfour-contact.workers.dev
 jobs:
+  file:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      id: ${{ steps.f.outputs.id }}
+      nom: ${{ steps.f.outputs.nom }}
+      photo: ${{ steps.f.outputs.photo }}
+    steps:
+      - name: Relever la file du site
+        id: f
+        run: |
+          jwt=$(curl -sf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=criniere-fabrique" | jq -r .value)
+          r=$(curl -sf -H "Authorization: Bearer $jwt" "$SITE/api/suivante" || echo '{}')
+          id=$(echo "$r" | jq -r '.id // empty')
+          if [ -z "$id" ]; then echo "file vide"; exit 0; fi
+          echo "commande : $id"
+          echo "id=$id" >> $GITHUB_OUTPUT
+          echo "nom=$(echo "$r" | jq -r .nom)" >> $GITHUB_OUTPUT
+          echo "photo=$(echo "$r" | jq -r .photo)" >> $GITHUB_OUTPUT
   fabrique:
+    needs: file
+    if: ${{ !cancelled() && (needs.file.result == 'skipped' || needs.file.outputs.id != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
     steps:
@@ -23,13 +50,13 @@ jobs:
         with: { fetch-depth: 2 }
       - name: Lire la commande
         id: cmd
-        env: { PHOTO_URL: "${{ github.event.inputs.photo }}" }
+        env: { PHOTO_URL: "${{ github.event.inputs.photo || needs.file.outputs.photo }}" }
         run: |
           if [ -n "$PHOTO_URL" ]; then
             # lien à usage unique : on télécharge tout de suite (le site efface la photo dès ce téléchargement)
             u="${PHOTO_URL%%\?*}"; p="entree/photo.${u##*.}"; mkdir -p entree
             curl -sfL "$PHOTO_URL" -o "$p" || { echo "photo introuvable (lien déjà utilisé ou expiré)"; exit 1; }
-            echo "photo=$p" >> $GITHUB_OUTPUT; echo "nom=${{ github.event.inputs.nom }}" >> $GITHUB_OUTPUT; echo "id=${{ github.event.inputs.id || format('manuel-{0}', github.run_id) }}" >> $GITHUB_OUTPUT
+            echo "photo=$p" >> $GITHUB_OUTPUT; echo "nom=${{ github.event.inputs.nom || needs.file.outputs.nom }}" >> $GITHUB_OUTPUT; echo "id=${{ github.event.inputs.id || needs.file.outputs.id || format('manuel-{0}', github.run_id) }}" >> $GITHUB_OUTPUT
           else
             f=$(git diff --name-only HEAD~1 HEAD -- commandes/ | grep '\.json$' | tail -1)
             echo "photo=$(python3 -c "import json;print(json.load(open('$f'))['photo'])")" >> $GITHUB_OUTPUT
