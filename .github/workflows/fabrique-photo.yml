@@ -2,11 +2,13 @@
 # Lancer : déposer commandes/<nom>.json = {"photo": "<chemin dans le dépôt ou URL>", "nom": "<Nom>"} , ou « Run workflow » (appli GitHub).
 # Résultat : onglet Actions -> la fabrication -> « Artifacts » : cheval.glb, rapport LiDAR (rapport.html), vidéos 5 angles, journal.
 name: Fabrique photo -> cheval
+run-name: ${{ inputs.id && format('Fabrication {0}', inputs.id) || github.event.head_commit.message }}
 on:
   workflow_dispatch:
     inputs:
       photo: { description: "Photo (chemin dans le dépôt ou URL)", required: true }
       nom: { description: "Nom du cheval", required: true, default: "Cheval" }
+      id: { description: "Identifiant (donné par le site)", required: false }
   push:
     branches: [main]
     paths: ['commandes/*.json']
@@ -21,9 +23,13 @@ jobs:
         with: { fetch-depth: 2 }
       - name: Lire la commande
         id: cmd
+        env: { PHOTO_URL: "${{ github.event.inputs.photo }}" }
         run: |
-          if [ -n "${{ github.event.inputs.photo }}" ]; then
-            echo "photo=${{ github.event.inputs.photo }}" >> $GITHUB_OUTPUT; echo "nom=${{ github.event.inputs.nom }}" >> $GITHUB_OUTPUT; echo "id=manuel-${{ github.run_id }}" >> $GITHUB_OUTPUT
+          if [ -n "$PHOTO_URL" ]; then
+            # lien à usage unique : on télécharge tout de suite (le site efface la photo dès ce téléchargement)
+            u="${PHOTO_URL%%\?*}"; p="entree/photo.${u##*.}"; mkdir -p entree
+            curl -sfL "$PHOTO_URL" -o "$p" || { echo "photo introuvable (lien déjà utilisé ou expiré)"; exit 1; }
+            echo "photo=$p" >> $GITHUB_OUTPUT; echo "nom=${{ github.event.inputs.nom }}" >> $GITHUB_OUTPUT; echo "id=${{ github.event.inputs.id || format('manuel-{0}', github.run_id) }}" >> $GITHUB_OUTPUT
           else
             f=$(git diff --name-only HEAD~1 HEAD -- commandes/ | grep '\.json$' | tail -1)
             echo "photo=$(python3 -c "import json;print(json.load(open('$f'))['photo'])")" >> $GITHUB_OUTPUT
