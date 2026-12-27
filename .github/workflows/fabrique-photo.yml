@@ -6,24 +6,24 @@ run-name: ${{ inputs.id && format('Fabrication {0}', inputs.id) || github.event.
 on:
   workflow_dispatch:
     inputs:
-      photo: { description: "Photo (chemin dans le dépôt ou URL)", required: true }
+      photo: { description: "Photo (chemin dans le dépôt ou URL) ; vide = relever la file du site", required: false }
       nom: { description: "Nom du cheval", required: true, default: "Cheval" }
       id: { description: "Identifiant (donné par le site)", required: false }
   push:
     branches: [main]
     paths: ['commandes/*.json']
   schedule:
-    - cron: '*/5 * * * *'   # relève la file du site toutes les 5 min (GitHub peut retarder de quelques minutes)
+    - cron: '*/5 * * * *'   # relève la file du site toutes les 5 min (en pratique GitHub ne le fait que toutes les 3 à 7 h : secours ; lancement immédiat = workflow_dispatch)
 permissions:
-  contents: write
-  id-token: write   # jeton OIDC : prouve au site que c'est bien ce dépôt (aucun secret)
+  contents: read   # droits élargis tâche par tâche, au plus juste
 env:
   SITE: https://criniere-fabrique.hugosulfour-contact.workers.dev
 jobs:
   file:
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.photo == '')
     runs-on: ubuntu-latest
     timeout-minutes: 3
+    permissions: { id-token: write }   # jeton OIDC : prouve au site que c'est bien ce dépôt (aucun secret)
     outputs:
       id: ${{ steps.f.outputs.id }}
       nom: ${{ steps.f.outputs.nom }}
@@ -38,31 +38,42 @@ jobs:
           if [ -z "$id" ]; then echo "file vide"; exit 0; fi
           echo "commande : $id"
           echo "id=$id" >> $GITHUB_OUTPUT
-          echo "nom=$(echo "$r" | jq -r .nom)" >> $GITHUB_OUTPUT
+          echo "nom=$(echo "$r" | jq -r .nom | tr -cd "[:alnum:] _-" | cut -c1-40)" >> $GITHUB_OUTPUT
           echo "photo=$(echo "$r" | jq -r .photo)" >> $GITHUB_OUTPUT
   fabrique:
     needs: file
     if: ${{ !cancelled() && (needs.file.result == 'skipped' || needs.file.outputs.id != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
+    permissions: { contents: write }
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 2 }
       - name: Lire la commande
         id: cmd
-        env: { PHOTO_URL: "${{ github.event.inputs.photo || needs.file.outputs.photo }}" }
+        # valeurs venues du site = non fiables : passées par l'environnement et nettoyées, jamais insérées dans le script
+        env:
+          PHOTO_URL: "${{ github.event.inputs.photo || needs.file.outputs.photo }}"
+          NOM: "${{ needs.file.outputs.nom || github.event.inputs.nom }}"
+          ID: "${{ needs.file.outputs.id || github.event.inputs.id || format('manuel-{0}', github.run_id) }}"
         run: |
-          if [ -n "$PHOTO_URL" ]; then
-            # lien à usage unique : on télécharge tout de suite (le site efface la photo dès ce téléchargement)
-            u="${PHOTO_URL%%\?*}"; p="entree/photo.${u##*.}"; mkdir -p entree
-            curl -sfL "$PHOTO_URL" -o "$p" || { echo "photo introuvable (lien déjà utilisé ou expiré)"; exit 1; }
-            echo "photo=$p" >> $GITHUB_OUTPUT; echo "nom=${{ github.event.inputs.nom || needs.file.outputs.nom }}" >> $GITHUB_OUTPUT; echo "id=${{ github.event.inputs.id || needs.file.outputs.id || format('manuel-{0}', github.run_id) }}" >> $GITHUB_OUTPUT
-          else
-            f=$(git diff --name-only HEAD~1 HEAD -- commandes/ | grep '\.json$' | tail -1)
-            echo "photo=$(python3 -c "import json;print(json.load(open('$f'))['photo'])")" >> $GITHUB_OUTPUT
-            echo "nom=$(python3 -c "import json;print(json.load(open('$f')).get('nom','Cheval'))")" >> $GITHUB_OUTPUT
-            echo "id=$(basename $f .json)" >> $GITHUB_OUTPUT
-          fi
+          case "$PHOTO_URL" in
+          http*)   # lien à usage unique : on télécharge tout de suite (le site efface la photo dès ce téléchargement)
+            u="${PHOTO_URL%%\?*}"; e=$(printf %s "${u##*.}" | tr -cd 'a-z'); p="entree/photo.$e"; mkdir -p entree
+            curl -sfL "$PHOTO_URL" -o "$p" || { echo "photo introuvable (lien déjà utilisé ou expiré)"; exit 1; } ;;
+          ?*) p="$PHOTO_URL" ;;
+          *) f=$(git diff --name-only HEAD~1 HEAD -- commandes/ | grep '\.json$' | tail -1)
+            p=$(jq -r .photo "$f"); NOM=$(jq -r '.nom // "Cheval"' "$f"); ID=$(basename "$f" .json) ;;
+          esac
+          NOM=$(printf %s "$NOM" | tr -cd '[:alnum:] _-' | cut -c1-40); ID=$(printf %s "$ID" | tr -cd 'A-Za-z0-9_-')
+          [ -f "$p" ] || { echo "photo absente"; exit 1; }
+          { echo "PHOTO=$(printf %s "$p" | tr -d '\n')"; echo "NOM=${NOM:-Cheval}"; echo "ID=$ID"; } >> "$GITHUB_ENV"
+      - name: Vérifier que tous les scripts sont là
+        run: |
+          cd unreal-chevaux/rig; m=0
+          for x in export.py correctifs.py qa/planches.py lidar/auto.py lidar/scan.py photo/profondeur.py photo/recaler_photo.py photo/sans_tresses.py photo/robe_photo.py $(grep -ohE "'[a-z_]+\.py'" lidar/auto.py | tr -d "'"); do
+            [ -n "$(find . -path "*$x" | head -1)" ] || { echo "MANQUE : $x"; m=1; }
+          done; exit $m
       - name: Blender 4.2 (cache)
         uses: actions/cache@v4
         with: { path: ~/blender, key: blender-4.2.3-linux }
@@ -86,7 +97,7 @@ jobs:
           PYTHON_IA: python
           MAX: '14'
           BANC_JEU: '0'
-        run: xvfb-run -a python fabrique/depuis_photo.py --photo "${{ steps.cmd.outputs.photo }}" --nom "${{ steps.cmd.outputs.nom }}" --sortie sortie
+        run: xvfb-run -a python fabrique/depuis_photo.py --photo "$PHOTO" --nom "$NOM" --sortie sortie
       - name: Résultat
         if: always()
         run: cat sortie/resultat.json 2>/dev/null || tail -40 sortie/journal.txt
@@ -94,13 +105,13 @@ jobs:
         if: always()
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          t="fabrication-${{ steps.cmd.outputs.id }}"; f=""
+          t="fabrication-$ID"; f=""
           for x in sortie/cheval.glb sortie/resultat.json sortie/journal.txt sortie/lidar/rapport.html sortie/lidar/planche_Gallop.jpg sortie/lidar/planche_Trot.jpg; do [ -f "$x" ] && f="$f $x"; done
-          gh release create "$t" $f --title "Fabrication ${{ steps.cmd.outputs.nom }}" --notes "Fabrication en ligne (essai ${{ github.run_id }})." --prerelease --target ${{ github.sha }} || gh release upload "$t" $f --clobber
+          gh release create "$t" $f --title "Fabrication $NOM" --notes "Fabrication en ligne (essai ${{ github.run_id }})." --prerelease --target ${{ github.sha }} || gh release upload "$t" $f --clobber
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: cheval-${{ steps.cmd.outputs.nom }}
+          name: cheval-${{ github.run_id }}
           path: |
             sortie/cheval.glb
             sortie/resultat.json
